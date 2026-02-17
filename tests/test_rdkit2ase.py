@@ -4,6 +4,7 @@ import numpy.testing as npt
 import pytest
 import rdkit
 from rdkit import Chem
+from rdkit.Chem import AllChem
 
 from molify import ase2rdkit, rdkit2ase, smiles2atoms
 
@@ -147,3 +148,45 @@ def test_rdkit2ase_nacn():
     ]
     assert atoms.get_initial_charges().tolist() == [-1, 0, 1]
     assert atoms.get_atomic_numbers().tolist() == [6, 7, 11]
+
+
+# --- Tests for new functionality introduced in "keep original 3D coord" ---
+
+
+def test_rdkit2ase_allow_conformers_returns_list(methanol):
+    """allow_conformers=True should return a list even for a single conformer."""
+    result = rdkit2ase(methanol, allow_conformers=True)
+    assert isinstance(result, list)
+    assert len(result) == 1
+    assert isinstance(result[0], ase.Atoms)
+    assert result[0].get_chemical_formula() == "CH4O"
+    assert result[0].info["smiles"] == "CO"
+
+
+def test_rdkit2ase_allow_conformers_empty():
+    """Empty mol with allow_conformers=True should return an empty list."""
+    mol = Chem.Mol()
+    result = rdkit2ase(mol, allow_conformers=True)
+    assert result == []
+
+
+def test_rdkit2ase_preserves_3d_coords():
+    """Pre-existing 3D conformer coordinates must be preserved as-is."""
+    mol = Chem.MolFromSmiles("CCO")
+    mol = Chem.AddHs(mol)
+    AllChem.EmbedMolecule(mol, randomSeed=7)
+    expected_positions = mol.GetConformer(0).GetPositions().copy()
+
+    atoms = rdkit2ase(mol)
+    npt.assert_array_almost_equal(atoms.get_positions(), expected_positions)
+
+
+def test_rdkit2ase_no_duplicate_hs():
+    """Molecule with Hs already embedded should not gain extra atoms."""
+    mol = Chem.MolFromSmiles("C")  # methane
+    mol = Chem.AddHs(mol)
+    AllChem.EmbedMolecule(mol, randomSeed=42)
+    n_atoms_expected = mol.GetNumAtoms()  # 5: 1 C + 4 H
+
+    atoms = rdkit2ase(mol)
+    assert len(atoms) == n_atoms_expected
