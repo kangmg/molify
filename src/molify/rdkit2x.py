@@ -1,61 +1,131 @@
+import logging
+from typing import Union
+
+import numpy as np
 import ase
 import networkx as nx
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
+logger = logging.getLogger(__name__)
 
-def rdkit2ase(mol: Chem.Mol, seed: int = 42) -> ase.Atoms:
-    """Convert an RDKit molecule to an ASE Atoms object.
+
+def _is_3d(mol: Chem.Mol) -> bool:
+    """Check for real 3D coordinates (handles unset Is3D flag)."""
+    if mol.GetNumConformers() == 0:
+        return False
+    conf = mol.GetConformer(0)
+    return conf.Is3D() or np.any(np.abs(conf.GetPositions()[:, 2]) > 1e-8)
+
+
+def _needs_hydrogens(mol: Chem.Mol) -> bool:
+    """Check if any heavy atom has unfilled implicit valence."""
+    return any(a.GetNumImplicitHs() > 0 for a in mol.GetAtoms())
+
+
+def _conformer_to_atoms(mol: Chem.Mol, conf_id: int, smiles: str) -> ase.Atoms:
+    """Extract ASE Atoms from a specific conformer."""
+    conf = mol.GetConformer(conf_id)
+    atoms = ase.Atoms(
+        positions=conf.GetPositions(),
+        numbers=[a.GetAtomicNum() for a in mol.GetAtoms()],
+    )
+    atoms.info["smiles"] = smiles
+    atoms.info["connectivity"] = [
+        (b.GetBeginAtomIdx(), b.GetEndAtomIdx(), b.GetBondTypeAsDouble())
+        for b in mol.GetBonds()
+    ]
+    charges = [a.GetFormalCharge() for a in mol.GetAtoms()]
+    if any(c != 0 for c in charges):
+        atoms.set_initial_charges(charges)
+    return atoms
+
+
+def rdkit2ase(
+    mol: Chem.Mol,
+    seed: int = 42,
+    allow_conformers: bool = False,
+) -> Union[ase.Atoms, list[ase.Atoms]]:
+    """Convert an RDKit molecule to ASE Atoms, preserving existing 3D info.
+
+    Workflow
+    --------
+    1. Detect real 3D conformer (flag + z-coordinate fallback).
+    2. Determine bonds if missing (XYZ-loaded molecules).
+    3. Add hydrogens only where implicit valence remains unfilled.
+    4. Validate added H positions (guard against (0,0,0) failures).
+    5. Fall back to SMILES-based embedding only when no 3D info exists.
 
     Parameters
     ----------
     mol : rdkit.Chem.Mol
-        RDKit molecule to convert
+        Input molecule.
     seed : int, optional
-        Random seed for conformer generation (default is 42)
+        Random seed for fallback conformer generation.
+    allow_conformers : bool, optional
+        If True, always return ``list[ase.Atoms]`` (one per conformer).
 
     Returns
     -------
-    ase.Atoms
-        ASE Atoms object with:
-        - Atomic positions from conformer coordinates
-        - Atomic numbers from molecular structure
-        - Connectivity information in atoms.info
-        - Formal charges if present
-        - SMILES string in atoms.info
-
-    Examples
-    --------
-    >>> from rdkit import Chem
-    >>> from molify import rdkit2ase
-    >>> mol = Chem.MolFromSmiles('CCO')
-    >>> atoms = rdkit2ase(mol)
-    >>> len(atoms)
-    9
+    ase.Atoms or list[ase.Atoms]
     """
     if mol.GetNumAtoms() == 0:
-        return ase.Atoms()
+        return [] if allow_conformers else ase.Atoms()
 
-    smiles = Chem.MolToSmiles(mol)
-    mol = Chem.AddHs(mol)
-    charges = [atom.GetFormalCharge() for atom in mol.GetAtoms()]
-    AllChem.EmbedMolecule(mol, randomSeed=seed)
+    mol = Chem.RWMol(mol)
+    has_3d = _is_3d(mol)
 
-    atoms = ase.Atoms(
-        positions=mol.GetConformer().GetPositions(),
-        numbers=[atom.GetAtomicNum() for atom in mol.GetAtoms()],
-    )
-    atoms.info["smiles"] = smiles
-    atoms.info["connectivity"] = []
-    for bond in mol.GetBonds():
-        a1 = bond.GetBeginAtomIdx()
-        a2 = bond.GetEndAtomIdx()
-        order = bond.GetBondTypeAsDouble()
-        atoms.info["connectivity"].append((a1, a2, order))
+    # --- Determine bonds if missing (XYZ case) ---
+    if mol.GetNumBonds() == 0 and has_3d:
+        try:
+            from rdkit.Chem import rdDetermineBonds
+            rdDetermineBonds.DetermineBonds(mol)
+        except Exception as e:
+            logger.warning(f"DetermineBonds failed (connectivity will be empty): {e}")
 
-    if any(charge != 0 for charge in charges):
-        atoms.set_initial_charges(charges)
-    return atoms
+    # --- Add hydrogens only where needed ---
+    n_atoms_before = mol.GetNumAtoms()
+    if _needs_hydrogens(mol):
+        mol = Chem.AddHs(mol, addCoords=has_3d)
+
+    # Validate: new H atoms should not sit at origin
+    if has_3d and mol.GetNumAtoms() > n_atoms_before:
+        pos = mol.GetConformer(0).GetPositions()
+        new_h_pos = pos[n_atoms_before:]
+        if np.all(np.abs(new_h_pos) < 1e-10):
+            logger.warning(
+                "AddHs produced (0,0,0) coordinates for H atoms; "
+                "re-embedding with EmbedMolecule."
+            )
+            AllChem.EmbedMolecule(mol, randomSeed=seed)
+            has_3d = _is_3d(mol)  # refresh
+
+    # --- SMILES for metadata ---
+    try:
+        smiles = Chem.MolToSmiles(Chem.RemoveHs(mol))
+    except Exception:
+        smiles = Chem.MolToSmiles(mol) if mol.GetNumBonds() > 0 else ""
+        logger.debug(f"RemoveHs failed; raw SMILES used: '{smiles}'")
+
+    # --- Generate conformer only as fallback ---
+    if not has_3d:
+        logger.warning("No 3D conformer found; falling back to SMILES embedding.")
+        if AllChem.EmbedMolecule(mol, randomSeed=seed) != 0:
+            if not smiles:
+                raise RuntimeError("No 3D coords and no valid SMILES to embed from.")
+            fresh = Chem.AddHs(Chem.MolFromSmiles(smiles))
+            if fresh is None or AllChem.EmbedMolecule(fresh, randomSeed=seed) != 0:
+                raise RuntimeError(f"Cannot generate 3D conformer for: {smiles}")
+            mol = fresh
+            logger.warning("Used fresh SMILES mol; atom indices may differ from input.")
+
+    # --- Return (always list if allow_conformers) ---
+    if allow_conformers:
+        return [
+            _conformer_to_atoms(mol, i, smiles)
+            for i in range(mol.GetNumConformers())
+        ]
+    return _conformer_to_atoms(mol, 0, smiles)
 
 
 def rdkit2networkx(mol: Chem.Mol) -> nx.Graph:
